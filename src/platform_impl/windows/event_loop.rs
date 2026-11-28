@@ -1714,6 +1714,11 @@ unsafe fn public_window_callback_inner(
             {
                 let mut w = userdata.window_state_lock();
                 w.mouse.set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, false)).ok();
+                // Forget the last position so the move that re-enters the window reports it, even
+                // when the cursor comes back to the pixel it left from (for example after passing
+                // over a child window or a jump from SendInput). Otherwise the spurious-move check
+                // in WM_MOUSEMOVE drops it and the window gets CursorEntered without a position.
+                w.mouse.last_position = None;
             }
 
             userdata.send_event(Event::WindowEvent {
