@@ -1255,7 +1255,14 @@ impl EventProcessor {
             }
         }
 
-        if self.window_exists(window) {
+        // The enter reports its position as a `CursorMoved`, so it is also the last reported
+        // position. Without recording it, a following motion back to the position reported before
+        // the pointer left is dropped as unchanged by `xinput2_mouse_motion`.
+        let new_cursor_pos = (event.event_x, event.event_y);
+        let entered = self.with_window(window, |window| {
+            window.shared_state_lock().cursor_pos = Some(new_cursor_pos);
+        });
+        if entered.is_some() {
             let position = PhysicalPosition::new(event.event_x, event.event_y);
 
             let event =
