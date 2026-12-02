@@ -635,6 +635,9 @@ impl Window {
 pub struct KeyEventExtra {
     pub text_with_all_modifiers: Option<SmolStr>,
     pub key_without_modifiers: Key,
+    /// The X11 core key event behind this key event, if any.
+    #[cfg(x11_platform)]
+    pub x11_origin: Option<crate::platform::x11::X11KeyOrigin>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

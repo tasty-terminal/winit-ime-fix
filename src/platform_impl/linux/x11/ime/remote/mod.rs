@@ -27,11 +27,6 @@ enum Wait {
     Destroy(u16),
     Key(u16),
 }
-#[derive(Clone, Copy)]
-enum ReplayRoute {
-    ServerFiltered,
-    LocalCompose,
-}
 struct Pending {
     kind: Wait,
     until: Instant,
@@ -61,8 +56,55 @@ pub(super) struct Remote {
     attrs: HashMap<AttributeName, u16>,
     contexts: HashMap<ffi::Window, Context>,
     keys: VecDeque<ffi::XKeyEvent>,
-    replay: VecDeque<(ffi::XKeyEvent, ReplayRoute)>,
+    put_back: PutBack,
+    /// Whether the key event last passed to `filter` was one the server returned.
+    last_returned: bool,
     retired_owners: VecDeque<u32>,
+}
+/// Keys this client put back into the Xlib queue, each list in queue order.
+#[derive(Default)]
+struct PutBack {
+    /// Unsent keys returned to local compose.
+    replay: VecDeque<ffi::XKeyEvent>,
+    /// Keys the server returned. Kept apart from `replay` so that a retire, which puts unsent keys
+    /// back in front of them, cannot hide them.
+    returned: VecDeque<ffi::XKeyEvent>,
+}
+/// What `filter` does with a key it had put back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PutBackKey {
+    /// Pass it on.
+    Pass,
+    /// Its context is gone or no longer focused.
+    Drop,
+}
+impl PutBack {
+    /// The key the server returned, if `key` is the next one. Checked before `tick`.
+    fn take_returned(
+        &mut self,
+        key: &ffi::XKeyEvent,
+        contexts: &HashMap<ffi::Window, Context>,
+    ) -> Option<PutBackKey> {
+        if !self.returned.front().is_some_and(|k| same_key(k, key)) {
+            return None;
+        }
+        self.returned.pop_front();
+        let live = contexts.get(&key.window).is_some_and(|c| c.focused && !c.removed);
+        Some(if live { PutBackKey::Pass } else { PutBackKey::Drop })
+    }
+    /// The unsent key returned to local compose, if `key` is the next one.
+    fn take_replayed(
+        &mut self,
+        key: &ffi::XKeyEvent,
+        contexts: &HashMap<ffi::Window, Context>,
+    ) -> Option<PutBackKey> {
+        if !self.replay.front().is_some_and(|k| same_key(k, key)) {
+            return None;
+        }
+        self.replay.pop_front();
+        let live = contexts.get(&key.window).is_some_and(|c| c.focused && !c.removed && c.allowed);
+        Some(if live { PutBackKey::Pass } else { PutBackKey::Drop })
+    }
 }
 impl Remote {
     pub fn new(x: Arc<XConnection>, sender: ImeEventSender) -> Option<Self> {
@@ -97,7 +139,8 @@ impl Remote {
             attrs: HashMap::new(),
             contexts: HashMap::new(),
             keys: VecDeque::new(),
-            replay: VecDeque::new(),
+            put_back: PutBack::default(),
+            last_returned: false,
             retired_owners: VecDeque::new(),
         })
     }
@@ -136,12 +179,27 @@ impl Remote {
             value: xim_parser::write_to_vec(value),
         })
     }
-    fn replay_key(&mut self, key: ffi::XKeyEvent, route: ReplayRoute) {
+    fn put_back_event(&self, key: ffi::XKeyEvent) {
         let mut event = ffi::XEvent { key };
         unsafe {
             (self.x.xlib.XPutBackEvent)(self.x.display, &mut event);
         }
-        self.replay.push_front((key, route));
+    }
+    /// Puts an unsent key back for local compose.
+    fn replay_key(&mut self, key: ffi::XKeyEvent) {
+        self.put_back_event(key);
+        self.put_back.replay.push_front(key);
+    }
+    /// Puts a key the server returned back into the queue.
+    fn return_key(&mut self, key: ffi::XKeyEvent) {
+        self.put_back_event(key);
+        self.put_back.returned.push_front(key);
+    }
+    /// Whether the key event last passed to [`Self::filter`] was one the server returned. Its
+    /// fields are then the ones this client rebuilt from the server's copy, not the ones the X
+    /// server delivered.
+    pub fn take_returned(&mut self) -> bool {
+        std::mem::take(&mut self.last_returned)
     }
     fn retire(&mut self, reason: &str) {
         tracing::warn!("XIM connection retired: {reason}; local compose remains available");
@@ -174,7 +232,7 @@ impl Remote {
         self.contexts.retain(|_, c| !c.removed);
         while let Some(k) = self.keys.pop_back() {
             if self.contexts.get(&k.window).is_some_and(|c| c.focused && c.allowed) {
-                self.replay_key(k, ReplayRoute::LocalCompose);
+                self.replay_key(k);
             }
         }
     }
@@ -242,28 +300,31 @@ impl Remote {
         }
     }
     pub fn filter(&mut self, e: &ffi::XEvent) -> Option<bool> {
-        self.tick(false);
+        self.last_returned = false;
         let kind = e.get_type();
-        if kind == ffi::KeyPress || kind == ffi::KeyRelease {
+        let is_key = kind == ffi::KeyPress || kind == ffi::KeyRelease;
+        // A returned key is recognized before `tick`: a retire there puts unsent keys in front of
+        // it.
+        if is_key {
+            match self.put_back.take_returned(unsafe { &e.key }, &self.contexts) {
+                Some(PutBackKey::Drop) => return Some(true),
+                Some(PutBackKey::Pass) => {
+                    // It has already passed the server's filter.
+                    self.last_returned = true;
+                    return Some(false);
+                },
+                None => {},
+            }
+        }
+        self.tick(false);
+        if is_key {
             let key = unsafe { e.key };
-            if self.replay.front().is_some_and(|(k, _)| same_key(k, &key)) {
-                let (_, route) = self.replay.pop_front().unwrap();
-                if !self.contexts.get(&key.window).is_some_and(|c| {
-                    c.focused
-                        && !c.removed
-                        && match route {
-                            ReplayRoute::LocalCompose => c.allowed,
-                            ReplayRoute::ServerFiltered => true,
-                        }
-                }) {
-                    return Some(true);
-                }
-                // Only server-returned keys have already passed an IM filter. Unsent fallback
-                // must still traverse local XFilterEvent, including its generated compose events.
-                return match route {
-                    ReplayRoute::ServerFiltered => Some(false),
-                    ReplayRoute::LocalCompose => None,
-                };
+            match self.put_back.take_replayed(&key, &self.contexts) {
+                Some(PutBackKey::Drop) => return Some(true),
+                // Unsent fallback must still traverse local XFilterEvent, including its generated
+                // compose events.
+                Some(PutBackKey::Pass) => return None,
+                None => {},
             }
             let c = self.contexts.get(&key.window)?;
             if !c.allowed || c.id.is_none() || self.transport.is_none() {
@@ -343,4 +404,95 @@ fn same_key(a: &ffi::XKeyEvent, b: &ffi::XKeyEvent) -> bool {
         && a.time == b.time
         && a.keycode == b.keycode
         && a.state == b.state
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: ffi::Window = 7;
+
+    fn key(serial: u64, keycode: u32) -> ffi::XKeyEvent {
+        // SAFETY: XKeyEvent is plain data; a null display is never dereferenced here.
+        let mut k: ffi::XKeyEvent = unsafe { std::mem::zeroed() };
+        k.type_ = ffi::KeyPress;
+        k.window = W;
+        k.serial = serial as _;
+        k.time = 100;
+        k.keycode = keycode;
+        k
+    }
+
+    fn contexts(focused: bool, removed: bool) -> HashMap<ffi::Window, Context> {
+        let mut c = Context { allowed: true, focused, removed, ..Context::default() };
+        c.id = Some(1);
+        HashMap::from([(W, c)])
+    }
+
+    /// Reads one key the way `filter` does: the returned list before `tick`, the replay list after.
+    fn read(
+        put_back: &mut PutBack,
+        k: &ffi::XKeyEvent,
+        contexts: &HashMap<ffi::Window, Context>,
+    ) -> (Option<PutBackKey>, Option<PutBackKey>) {
+        let returned = put_back.take_returned(k, contexts);
+        let replayed = if returned.is_none() { put_back.take_replayed(k, contexts) } else { None };
+        (returned, replayed)
+    }
+
+    #[test]
+    fn a_key_returned_by_the_xim_server_is_marked() {
+        let live = contexts(true, false);
+        let (server, unsent, real) = (key(1, 24), key(2, 25), key(3, 26));
+
+        // The server returned a key, then a retire put an unsent key back in front of it.
+        let mut put_back = PutBack::default();
+        put_back.returned.push_front(server);
+        put_back.replay.push_front(unsent);
+        assert_eq!(read(&mut put_back, &unsent, &live), (None, Some(PutBackKey::Pass)), "unsent");
+        assert_eq!(read(&mut put_back, &server, &live), (Some(PutBackKey::Pass), None), "returned");
+        assert!(put_back.returned.is_empty() && put_back.replay.is_empty());
+        // The same event is matched once.
+        assert_eq!(read(&mut put_back, &server, &live), (None, None), "matched once");
+
+        // A retire inside `tick` happens after the returned key was recognized.
+        let mut put_back = PutBack::default();
+        put_back.returned.push_front(server);
+        assert_eq!(put_back.take_returned(&server, &live), Some(PutBackKey::Pass));
+        put_back.replay.push_front(unsent);
+        assert_eq!(read(&mut put_back, &unsent, &live), (None, Some(PutBackKey::Pass)));
+
+        // A key outside XIM, or one the forward mask excludes, was never put back.
+        let mut put_back = PutBack::default();
+        assert_eq!(read(&mut put_back, &real, &live), (None, None), "not put back");
+
+        // The server consumed an earlier key and returned only a later one: that key is marked
+        // without pairing it with anything sent.
+        let mut put_back = PutBack::default();
+        put_back.returned.push_front(real);
+        assert_eq!(read(&mut put_back, &real, &live), (Some(PutBackKey::Pass), None));
+
+        // A returned key whose context is gone or unfocused is dropped.
+        for (focused, removed) in [(false, false), (true, true)] {
+            let mut put_back = PutBack::default();
+            put_back.returned.push_front(server);
+            let ctx = contexts(focused, removed);
+            assert_eq!(read(&mut put_back, &server, &ctx), (Some(PutBackKey::Drop), None));
+        }
+        let mut put_back = PutBack::default();
+        put_back.returned.push_front(server);
+        assert_eq!(put_back.take_returned(&server, &HashMap::new()), Some(PutBackKey::Drop));
+    }
+
+    #[test]
+    fn an_unsent_key_still_needs_its_context_allowed() {
+        let mut ctx = contexts(true, false);
+        ctx.get_mut(&W).unwrap().allowed = false;
+        let unsent = key(2, 25);
+        let mut put_back = PutBack::default();
+        put_back.replay.push_front(unsent);
+        assert_eq!(read(&mut put_back, &unsent, &ctx), (None, Some(PutBackKey::Drop)));
+        // A returned key does not need it: the server already filtered it.
+        put_back.returned.push_front(unsent);
+        assert_eq!(read(&mut put_back, &unsent, &ctx), (Some(PutBackKey::Pass), None));
+    }
 }

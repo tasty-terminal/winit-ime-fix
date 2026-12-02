@@ -164,7 +164,7 @@ impl Remote {
                     serial: xev.sequence as _,
                     send_event: 0,
                 };
-                self.replay_key(key, ReplayRoute::ServerFiltered);
+                self.return_key(key);
                 if flag.contains(ForwardEventFlag::SYNCHRONOUS) {
                     self.sync(input_method_id, input_context_id)?;
                 }

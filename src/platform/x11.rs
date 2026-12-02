@@ -252,3 +252,33 @@ impl MonitorHandleExtX11 for MonitorHandle {
         self.inner.native_identifier()
     }
 }
+
+/// The X11 core key event behind a [`KeyEvent`](crate::event::KeyEvent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct X11KeyOrigin {
+    /// The X keycode of the event.
+    pub keycode: u32,
+    /// Whether the event was sent with `XSendEvent` (the `send_event` flag of the event).
+    pub send_event: bool,
+    /// The `subwindow` field of the event.
+    pub subwindow: u32,
+    /// Whether an XIM server may have rebuilt the event. The other fields are then the ones the
+    /// input method reconstructed, so `send_event` and `subwindow` do not tell where the key came
+    /// from.
+    pub im_returned: bool,
+}
+
+/// Additional methods on [`KeyEvent`](crate::event::KeyEvent) that are specific to X11.
+pub trait KeyEventExtX11 {
+    /// The X11 core key event behind this event. `None` for events that did not come from one
+    /// (Wayland, or keys synthesized when a window gains focus).
+    fn x11_origin(&self) -> Option<X11KeyOrigin>;
+}
+
+#[cfg(x11_platform)]
+impl KeyEventExtX11 for crate::event::KeyEvent {
+    #[inline]
+    fn x11_origin(&self) -> Option<X11KeyOrigin> {
+        self.platform_specific.x11_origin
+    }
+}

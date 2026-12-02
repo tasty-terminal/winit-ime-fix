@@ -18,6 +18,7 @@ use self::context::ImeContext;
 pub use self::context::ImeContextCreationError;
 use self::inner::{close_im, ImeInner};
 use self::input_method::PotentialInputMethods;
+use self::server::ServerBinding;
 use super::{ffi, util, XConnection, XError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -134,6 +135,16 @@ impl Ime {
     }
     pub fn filter_remote(&mut self, event: &ffi::XEvent) -> Option<bool> {
         self.remote.as_mut().and_then(|r| r.filter(event))
+    }
+    /// Whether the key event just filtered may have been rebuilt by an XIM server rather than
+    /// delivered by the X server. With the remote client this is a key the server returned. Without
+    /// it, every key is marked while libX11 is bound to anything but local processing, since its
+    /// server round trip cannot be told apart.
+    pub fn key_im_returned(&mut self) -> bool {
+        match self.remote.as_mut() {
+            Some(remote) => remote.take_returned(),
+            None => self.inner.im.as_ref().is_some_and(|im| im.server != ServerBinding::Local),
+        }
     }
     pub fn retry_reconnect(&mut self, server_changed: bool) {
         if let Some(remote) = self.remote.as_mut() {

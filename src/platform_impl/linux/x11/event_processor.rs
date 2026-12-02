@@ -26,6 +26,7 @@ use crate::event::{
 };
 use crate::event_loop::ActiveEventLoop as RootAEL;
 use crate::keyboard::ModifiersState;
+use crate::platform::x11::X11KeyOrigin;
 use crate::platform_impl::common::xkb::{self, XkbState};
 use crate::platform_impl::platform::common::xkb::Context;
 use crate::platform_impl::platform::x11::ime::{ImeEvent, ImeEventReceiver, ImeRequest};
@@ -242,7 +243,11 @@ impl EventProcessor {
                     ElementState::Released
                 };
 
-                self.xinput_key_input(xev.as_mut(), state, &mut callback);
+                let im_returned = Self::window_target(&self.target)
+                    .ime
+                    .as_ref()
+                    .is_some_and(|ime| ime.borrow_mut().key_im_returned());
+                self.xinput_key_input(xev.as_mut(), state, im_returned, &mut callback);
             },
             xlib::GenericEvent => {
                 let wt = Self::window_target(&self.target);
@@ -943,6 +948,7 @@ impl EventProcessor {
         &mut self,
         xev: &mut XKeyEvent,
         state: ElementState,
+        im_returned: bool,
         mut callback: F,
     ) where
         F: FnMut(&RootAEL, Event<T>),
@@ -1019,7 +1025,13 @@ impl EventProcessor {
             }
 
             if let Some(mut key_processor) = self.xkb_context.key_context() {
-                let event = key_processor.process_key_event(keycode, state, repeat);
+                let mut event = key_processor.process_key_event(keycode, state, repeat);
+                event.platform_specific.x11_origin = Some(X11KeyOrigin {
+                    keycode: xev.keycode,
+                    send_event: xev.send_event != 0,
+                    subwindow: xev.subwindow as u32,
+                    im_returned,
+                });
                 let event = Event::WindowEvent {
                     window_id,
                     event: WindowEvent::KeyboardInput { device_id, event, is_synthetic: false },
