@@ -397,8 +397,12 @@ impl Remote {
         Ok(())
     }
 }
+/// Whether two queue copies are the same put-back key. `subwindow` is compared because the server
+/// keeps it on a returned key and a client may use it to tell its own resent keys apart;
+/// `send_event` is not, because a returned key always has it cleared.
 fn same_key(a: &ffi::XKeyEvent, b: &ffi::XKeyEvent) -> bool {
     a.window == b.window
+        && a.subwindow == b.subwindow
         && a.type_ == b.type_
         && a.serial == b.serial
         && a.time == b.time
@@ -481,6 +485,31 @@ mod tests {
         let mut put_back = PutBack::default();
         put_back.returned.push_front(server);
         assert_eq!(put_back.take_returned(&server, &HashMap::new()), Some(PutBackKey::Drop));
+    }
+
+    #[test]
+    fn a_returned_key_matches_only_its_own_copy() {
+        let live = contexts(true, false);
+        let mut tagged = key(1, 24);
+        tagged.subwindow = 0x8000_0005;
+        let untagged = key(1, 24);
+        // Two copies that differ only in `subwindow`: each list entry is taken by its own copy.
+        for (returned, unsent) in [(tagged, untagged), (untagged, tagged)] {
+            let mut put_back = PutBack::default();
+            put_back.returned.push_front(returned);
+            put_back.replay.push_front(unsent);
+            assert_eq!(
+                read(&mut put_back, &unsent, &live),
+                (None, Some(PutBackKey::Pass)),
+                "unsent"
+            );
+            assert_eq!(
+                read(&mut put_back, &returned, &live),
+                (Some(PutBackKey::Pass), None),
+                "returned"
+            );
+            assert!(put_back.returned.is_empty() && put_back.replay.is_empty());
+        }
     }
 
     #[test]
