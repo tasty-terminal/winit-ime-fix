@@ -1,6 +1,6 @@
 #![allow(clippy::unnecessary_cast)]
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ptr;
 
 use objc2::rc::{Retained, WeakId};
@@ -134,6 +134,8 @@ pub struct ViewState {
     /// True if the current key event should be forwarded
     /// to the application, even during IME
     forward_key_to_app: Cell<bool>,
+    // A release can arrive after Command has already been released.
+    command_keys: RefCell<HashSet<u16>>,
 
     marked_text: RefCell<Retained<NSMutableAttributedString>>,
     accepts_first_mouse: bool,
@@ -523,7 +525,13 @@ declare_class!(
                 _ => old_ime_state != self.ivars().ime_state.get(),
             };
 
-            if !had_ime_input || self.ivars().forward_key_to_app.get() {
+            let code = unsafe { event.keyCode() };
+            if has_cmd {
+                self.ivars().command_keys.borrow_mut().insert(code);
+            } else if !unsafe { event.isARepeat() } {
+                self.ivars().command_keys.borrow_mut().remove(&code);
+            }
+            if has_cmd || !had_ime_input || self.ivars().forward_key_to_app.get() {
                 let key_event = create_key_event(&event, true, unsafe { event.isARepeat() });
                 self.queue_event(WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
@@ -540,8 +548,8 @@ declare_class!(
             let event = replace_event(event, self.option_as_alt());
             self.update_modifiers(&event, false);
 
-            // We want to send keyboard input when we are currently in the ground state.
-            if matches!(
+            let command_key = self.ivars().command_keys.borrow_mut().remove(&unsafe { event.keyCode() });
+            if command_key || matches!(
                 self.ivars().ime_state.get(),
                 ImeState::Ground | ImeState::Disabled
             ) {
@@ -840,6 +848,7 @@ impl WinitView {
             input_source_changed: Default::default(),
             ime_allowed: Default::default(),
             forward_key_to_app: Default::default(),
+            command_keys: Default::default(),
             marked_text: Default::default(),
             accepts_first_mouse,
             _ns_window: WeakId::new(&window.retain()),
@@ -940,7 +949,19 @@ impl WinitView {
     }
 
     /// Reset modifiers and emit a synthetic ModifiersChanged event if deemed necessary.
+    pub(super) fn discard_ime_preedit(&self) {
+        if self.ivars().ime_state.get() != ImeState::Preedit {
+            return;
+        }
+        self.ivars().ime_state.set(ImeState::Ground);
+        *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+        if let Some(context) = self.inputContext() {
+            context.discardMarkedText();
+        }
+    }
+
     pub(super) fn reset_modifiers(&self) {
+        self.ivars().command_keys.borrow_mut().clear();
         if !self.ivars().modifiers.get().state().is_empty() {
             self.ivars().modifiers.set(Modifiers::default());
             self.queue_event(WindowEvent::ModifiersChanged(self.ivars().modifiers.get()));
