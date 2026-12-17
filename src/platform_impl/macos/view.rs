@@ -496,8 +496,21 @@ declare_class!(
                 // and the IME didn't produce a preedit or commit (state is
                 // still Ground, forward_key_to_app is false), retry once —
                 // the second call goes through the now-active IME correctly.
-                if self.ivars().input_source_changed.get()
-                    && self.ivars().ime_state.get() == ImeState::Ground
+                let state = self.ivars().ime_state.get();
+                let switched = self.ivars().input_source_changed.get() && state == ImeState::Ground;
+                // On first activation the source can already be Korean. AppKit
+                // can insert a standalone jamo before attaching the input method.
+                // Retry only an unhandled two-set letter, never shortcuts or
+                // a key that produced composition/commit.
+                let cold_korean = state == ImeState::Disabled
+                    && self.ivars().input_source.borrow().as_str()
+                        == "com.apple.inputmethod.Korean.2SetKorean"
+                    && !unsafe { event.modifierFlags() }.intersects(
+                        NSEventModifierFlags::NSEventModifierFlagControl
+                            | NSEventModifierFlags::NSEventModifierFlagOption,
+                    )
+                    && matches!(unsafe { event.keyCode() }, 0..=9 | 11..=17 | 31..=32 | 34..=35 | 37..=38 | 40 | 45..=46);
+                if (switched || cold_korean)
                     && !self.ivars().forward_key_to_app.get()
                 {
                     self.ivars().input_source_changed.set(false);
